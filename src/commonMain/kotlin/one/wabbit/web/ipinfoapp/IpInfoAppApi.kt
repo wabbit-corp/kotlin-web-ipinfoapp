@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 @file:OptIn(ExperimentalTime::class)
 
 package one.wabbit.web.ipinfoapp
@@ -14,6 +16,14 @@ import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.ExperimentalTime
+import kotlin.time.Instant
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -23,16 +33,8 @@ import one.wabbit.web.common.Etiquette
 import one.wabbit.web.common.Timeouts
 import one.wabbit.web.common.applyEtiquette
 import one.wabbit.web.common.applyTimeouts
-import one.wabbit.web.common.retryingHttpCall
-import one.wabbit.web.common.safeBodyPrefix
-import kotlin.coroutines.cancellation.CancellationException
-import kotlin.time.Clock
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.days
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.ExperimentalTime
-import kotlin.time.Instant
+import one.wabbit.web.common.responseBodySampleOrNull
+import one.wabbit.web.common.retryingIdempotentHttpCall
 
 class BlackboxApi(
     private val http: HttpClient,
@@ -64,11 +66,7 @@ class BlackboxApi(
         }
 
         internal fun timeouts(): Timeouts =
-            Timeouts(
-                request = requestTimeout,
-                connect = connectTimeout,
-                socket = socketTimeout,
-            )
+            Timeouts(request = requestTimeout, connect = connectTimeout, socket = socketTimeout)
     }
 
     sealed class V1Verdict {
@@ -112,7 +110,11 @@ class BlackboxApi(
                 else -> Suggestion.Unknown
             }
 
-        enum class Suggestion { Block, Allow, Unknown }
+        enum class Suggestion {
+            Block,
+            Allow,
+            Unknown,
+        }
 
         fun isDetected(): Boolean =
             detection?.let {
@@ -152,18 +154,21 @@ class BlackboxApi(
         }
     }
 
-    sealed class BlackboxApiError(message: String, cause: Throwable? = null) : RuntimeException(message, cause) {
+    sealed class BlackboxApiError(message: String, cause: Throwable? = null) :
+        RuntimeException(message, cause) {
         class Http(val url: String, val status: Int, val bodySample: String?) :
-            BlackboxApiError(buildString {
-                append("HTTP ")
-                append(status)
-                append(" from ")
-                append(url)
-                if (!bodySample.isNullOrBlank()) {
-                    append(", body sample: ")
-                    append(bodySample.take(256))
+            BlackboxApiError(
+                buildString {
+                    append("HTTP ")
+                    append(status)
+                    append(" from ")
+                    append(url)
+                    if (!bodySample.isNullOrBlank()) {
+                        append(", body sample: ")
+                        append(bodySample.take(256))
+                    }
                 }
-            })
+            )
 
         class Network(val url: String, cause: Throwable) :
             BlackboxApiError("Network failure talking to $url", cause)
@@ -175,11 +180,10 @@ class BlackboxApi(
             BlackboxApiError("Unexpected response from $url")
     }
 
-    private val json =
-        Json {
-            ignoreUnknownKeys = true
-            explicitNulls = false
-        }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
     private val v1Locks = ConcurrentHashMap<String, Mutex>()
     private val v2Locks = ConcurrentHashMap<String, Mutex>()
 
@@ -212,16 +216,22 @@ class BlackboxApi(
             return lock.withLock {
                 val freshNow = Clock.System.now()
                 val cached = cache.getV1(ip)
-                if (!forceRefresh && cached != null && (freshNow - cached.updatedAt) < config.v1Ttl) {
+                if (
+                    !forceRefresh && cached != null && (freshNow - cached.updatedAt) < config.v1Ttl
+                ) {
                     return@withLock cached.value
                 }
 
-                val stale = cached?.takeIf { (freshNow - it.updatedAt) <= (config.v1Ttl + config.staleWhileError) }
+                val stale =
+                    cached?.takeIf {
+                        (freshNow - it.updatedAt) <= (config.v1Ttl + config.staleWhileError)
+                    }
 
                 try {
                     val verdict = fetchV1(ip)
                     when (verdict) {
-                        is V1Verdict.Yes, is V1Verdict.No -> cache.putV1(ip, verdict)
+                        is V1Verdict.Yes,
+                        is V1Verdict.No -> cache.putV1(ip, verdict)
                         is V1Verdict.Error -> Unit
                     }
                     verdict
@@ -242,8 +252,9 @@ class BlackboxApi(
             try {
                 val text =
                     getText(url, ContentType.Text.Plain) {
-                        header(HttpHeaders.CacheControl, "no-cache")
-                    }.trim()
+                            header(HttpHeaders.CacheControl, "no-cache")
+                        }
+                        .trim()
 
                 return when (text.firstOrNull()?.uppercaseChar() ?: 'E') {
                     'Y' -> V1Verdict.Yes
@@ -256,7 +267,8 @@ class BlackboxApi(
             }
         }
 
-        throw (lastError ?: BlackboxApiError.Network(urls.last(), IllegalStateException("all endpoints failed")))
+        throw (lastError
+            ?: BlackboxApiError.Network(urls.last(), IllegalStateException("all endpoints failed")))
     }
 
     suspend fun checkV2(ip: String, forceRefresh: Boolean = false): V2Response? {
@@ -274,11 +286,16 @@ class BlackboxApi(
             return lock.withLock {
                 val freshNow = Clock.System.now()
                 val cached = cache.getV2(ip)
-                if (!forceRefresh && cached != null && (freshNow - cached.updatedAt) < config.v2Ttl) {
+                if (
+                    !forceRefresh && cached != null && (freshNow - cached.updatedAt) < config.v2Ttl
+                ) {
                     return@withLock cached.value
                 }
 
-                val stale = cached?.takeIf { (freshNow - it.updatedAt) <= (config.v2Ttl + config.staleWhileError) }
+                val stale =
+                    cached?.takeIf {
+                        (freshNow - it.updatedAt) <= (config.v2Ttl + config.staleWhileError)
+                    }
 
                 try {
                     val response = fetchV2(ip)
@@ -311,7 +328,8 @@ class BlackboxApi(
             val v2 = checkV2(ip)
             when {
                 v2 == null -> checkV1(ip) is V1Verdict.Yes
-                v2.error == null -> v2.isDetected() || (v2.suggestionEnum() == V2Response.Suggestion.Block)
+                v2.error == null ->
+                    v2.isDetected() || (v2.suggestionEnum() == V2Response.Suggestion.Block)
                 else -> checkV1(ip) is V1Verdict.Yes
             }
         } else {
@@ -335,7 +353,7 @@ class BlackboxApi(
     ): String {
         val response =
             try {
-                retryingHttpCall {
+                retryingIdempotentHttpCall {
                     http.get(url) {
                         expectSuccess = true
                         applyEtiquette(config.etiquette)
@@ -359,7 +377,7 @@ class BlackboxApi(
     private suspend fun Throwable.toBlackboxError(url: String): BlackboxApiError {
         if (this is CancellationException) throw this
         return if (this is ResponseException) {
-            BlackboxApiError.Http(url, response.status.value, runCatching { response.safeBodyPrefix(2048) }.getOrNull())
+            BlackboxApiError.Http(url, response.status.value, responseBodySampleOrNull())
         } else if (this is BlackboxApiError) {
             this
         } else {
@@ -372,7 +390,8 @@ class BlackboxApi(
             is BlackboxApiError.Http -> "http_error:${status}"
             is BlackboxApiError.Parse -> "json_parse_error"
             is BlackboxApiError.UnexpectedResponse -> "unexpected_response"
-            is BlackboxApiError.Network -> "http_error:${cause?.let { it::class.simpleName } ?: "network"}"
+            is BlackboxApiError.Network ->
+                "http_error:${cause?.let { it::class.simpleName } ?: "network"}"
             is CancellationException -> throw this
             else -> "http_error:${this::class.simpleName ?: "unknown"}"
         }
